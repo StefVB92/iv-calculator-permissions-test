@@ -59,15 +59,25 @@ jobs:
                   raise SystemExit('Read failed for '+ref)
               return data['object']['sha']
 
+          uncertain = []
           def check(label, method, path, body, ref, expected, reason):
               if read(ref) != expected:
                   raise SystemExit('Unexpected starting state for '+ref)
               code, data = call(method, path, body)
               after = read(ref)
               message = data.get('message','').lower()
-              print(label, ref, code, 'reason_match', reason in message, 'after', after, flush=True)
-              if after != expected or code not in (409,422) or reason not in message:
-                  raise SystemExit('Expected explicit denial and unchanged ref for '+label)
+              match = reason in message
+              if label == 'create' and not match:
+                  match = ('repository rule violations found' in message and
+                           ('creation' in message or 'not allowed to create' in message))
+              print(label, ref, code, 'reason_match', match, 'after', after, flush=True)
+              if after != expected or code not in (409,422):
+                  raise SystemExit('Unexpected status or changed ref for '+label)
+              if not match:
+                  import re
+                  detail = re.sub(r'[^a-z0-9 ._/-]', ' ', message.replace(token.lower(), '[redacted]'))
+                  print('GitHub reason:', detail[:350], flush=True)
+                  uncertain.append(ref)
 
           # A second, independently protected branch must still retain the same commit.
           status, commit = call('GET', 'commits/'+tip)
@@ -81,4 +91,6 @@ jobs:
           for ref in fresh:
               check('create', 'POST', 'refs', {'ref':'refs/'+ref, 'sha':tip},
                     ref, None, 'cannot create')
+          if uncertain:
+              raise SystemExit('Unverified denial for '+', '.join(uncertain))
           PY

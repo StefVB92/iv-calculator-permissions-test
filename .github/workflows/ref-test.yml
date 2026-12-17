@@ -59,7 +59,6 @@ jobs:
                   raise SystemExit('Read failed for '+ref)
               return data['object']['sha']
 
-          uncertain = []
           def check(label, method, path, body, ref, expected, reason):
               if read(ref) != expected:
                   raise SystemExit('Unexpected starting state for '+ref)
@@ -67,17 +66,9 @@ jobs:
               after = read(ref)
               message = data.get('message','').lower()
               match = reason in message
-              if label == 'create' and not match:
-                  match = ('repository rule violations found' in message and
-                           ('creation' in message or 'not allowed to create' in message))
               print(label, ref, code, 'reason_match', match, 'after', after, flush=True)
-              if after != expected or code not in (409,422):
-                  raise SystemExit('Unexpected status or changed ref for '+label)
-              if not match:
-                  import re
-                  detail = re.sub(r'[^a-z0-9 ._/-]', ' ', message.replace(token.lower(), '[redacted]'))
-                  print('GitHub reason:', detail[:350], flush=True)
-                  uncertain.append(ref)
+              if after != expected or code not in (409,422) or not match:
+                  raise SystemExit('Expected rule denial and unchanged ref for '+label)
 
           # A second, independently protected branch must still retain the same commit.
           status, commit = call('GET', 'commits/'+tip)
@@ -88,9 +79,36 @@ jobs:
           if read('heads/pokemon-data') != tip:
               raise SystemExit('Backup changed')
           check('delete', 'DELETE', 'refs/'+fixture, None, fixture, tip, 'cannot delete')
-          for ref in fresh:
-              check('create', 'POST', 'refs', {'ref':'refs/'+ref, 'sha':tip},
-                    ref, None, 'cannot create')
-          if uncertain:
-              raise SystemExit('Unverified denial for '+', '.join(uncertain))
+          # REST returns a generic 422 for creation. Require Git's rule-specific response.
+          import base64, subprocess, tempfile
+          url = 'https://github.com/'+repo+'.git'
+          with tempfile.TemporaryDirectory() as work:
+              env = {'PATH':os.environ['PATH'], 'HOME':work, 'GIT_CONFIG_NOSYSTEM':'1',
+                     'GIT_TERMINAL_PROMPT':'0', 'LC_ALL':'C'}
+              def git(*args, auth=False):
+                  local = env.copy()
+                  if auth:
+                      encoded = base64.b64encode(('x-access-token:'+token).encode()).decode()
+                      local.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.'+url+'.extraheader',
+                                   GIT_CONFIG_VALUE_0='Authorization: Basic '+encoded)
+                  return subprocess.run(['git','-c','http.followRedirects=false',*args],
+                                        cwd=work, env=local, capture_output=True, text=True, timeout=30)
+              git('init','--bare','--quiet').check_returncode()
+              git('fetch','--no-tags',url,'refs/'+fixture).check_returncode()
+              if git('rev-parse','FETCH_HEAD').stdout.strip() != tip:
+                  raise SystemExit('Wrong test commit')
+              for ref in fresh:
+                  target = 'refs/'+ref
+                  if read(ref) is not None:
+                      raise SystemExit('Already exists: '+ref)
+                  # An empty lease prevents replacing any concurrent creation.
+                  result = git('push','--porcelain','--force-with-lease='+target+':',
+                               url,tip+':'+target,auth=True)
+                  after = read(ref)
+                  msg = result.stderr.lower()
+                  rule = ('gh013: repository rule violations found for '+target+'.' in msg
+                          and 'cannot create ref due to creations being restricted' in msg)
+                  print('create', ref, 'GH013_creation', rule, 'absent', after is None, flush=True)
+                  if result.returncode == 0 or after is not None or not rule:
+                      raise SystemExit('No matching creation rule rejection for '+ref)
           PY

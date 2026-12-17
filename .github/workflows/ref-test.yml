@@ -35,7 +35,7 @@ jobs:
           fixture = 'heads/b94-ref-fixture'
           tip = '81b32dd257474877e068242dd97448c94ff9ad55'
           parent = '440e54dca9f5864da51d6c54844fedca9d0f5205'
-          fresh = ('heads/b94-new-test', 'heads/b94-test/nested', 'tags/b94-test-tag')
+          fresh = ('heads/b94-new-test', 'heads/b94-test/nested', 'tags/b94-test-tag', 'heads/b94-reserved-db')
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):

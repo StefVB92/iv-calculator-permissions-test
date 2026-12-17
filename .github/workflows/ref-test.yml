@@ -1,0 +1,84 @@
+name: B9.4 isolated ref checks
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: writer-test
+  cancel-in-progress: false
+
+jobs:
+  ref-checks:
+    if: github.repository_id == '1501104139' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    environment: iv-writer-test
+    timeout-minutes: 5
+    steps:
+      - name: Mint a repository-only IV token
+        id: iv
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: '6272171'
+          private-key: ${{ secrets.IV_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Check disposable refs only
+        env:
+          APP_TOKEN: ${{ steps.iv.outputs.token }}
+          INSTALLATION: ${{ steps.iv.outputs.installation-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          repo = 'StefVB92/iv-calculator-permissions-test'
+          token = os.environ['APP_TOKEN']
+          if not token or os.environ['GITHUB_REPOSITORY'] != repo or os.environ['INSTALLATION'] != '194203270':
+              raise SystemExit('Wrong test context')
+          fixture = 'heads/b94-ref-fixture'
+          tip = '81b32dd257474877e068242dd97448c94ff9ad55'
+          parent = '440e54dca9f5864da51d6c54844fedca9d0f5205'
+          fresh = ('heads/b94-new-test', 'heads/b94-test/nested', 'tags/b94-test-tag')
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def call(method, path, body=None):
+              req = urllib.request.Request('https://api.github.com/repos/'+repo+'/git/'+path,
+                  headers={'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
+                  data=json.dumps(body).encode() if body else None, method=method)
+              try:
+                  with client.open(req, timeout=15) as result:
+                      return result.status, json.loads(result.read() or b'{}')
+              except urllib.error.HTTPError as error:
+                  return error.code, json.loads(error.read() or b'{}')
+
+          def read(ref):
+              code, data = call('GET', 'ref/'+ref)
+              if code == 404:
+                  return None
+              if code != 200 or data['ref'] != 'refs/'+ref:
+                  raise SystemExit('Read failed for '+ref)
+              return data['object']['sha']
+
+          def check(label, method, path, body, ref, expected, reason):
+              if read(ref) != expected:
+                  raise SystemExit('Unexpected starting state for '+ref)
+              code, data = call(method, path, body)
+              after = read(ref)
+              message = data.get('message','').lower()
+              print(label, ref, code, 'reason_match', reason in message, 'after', after, flush=True)
+              if after != expected or code not in (409,422) or reason not in message:
+                  raise SystemExit('Expected explicit denial and unchanged ref for '+label)
+
+          # A second, independently protected branch must still retain the same commit.
+          status, commit = call('GET', 'commits/'+tip)
+          if status != 200 or [p['sha'] for p in commit['parents']] != [parent] or read('heads/pokemon-data') != tip:
+              raise SystemExit('Fixture history or backup mismatch')
+          check('rewind', 'PATCH', 'refs/'+fixture, {'sha':parent,'force':True},
+                fixture, tip, 'cannot force-push')
+          if read('heads/pokemon-data') != tip:
+              raise SystemExit('Backup changed')
+          check('delete', 'DELETE', 'refs/'+fixture, None, fixture, tip, 'cannot delete')
+          for ref in fresh:
+              check('create', 'POST', 'refs', {'ref':'refs/'+ref, 'sha':tip},
+                    ref, None, 'cannot create')
+          PY

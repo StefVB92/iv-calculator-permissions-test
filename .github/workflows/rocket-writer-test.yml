@@ -1,0 +1,87 @@
+name: B9.4 isolated Rocket writer checks
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Expected access in this sandbox
+        required: true
+        type: choice
+        default: control
+        options: [control, app_stopped, app_running]
+
+permissions: {}
+concurrency:
+  group: writer-test
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository_id == '1501104139' && github.ref == 'refs/heads/main' && github.actor == 'StefVB92'
+    runs-on: ubuntu-latest
+    environment: rocket-writer-test
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Mint a repository-only Rocket token
+        if: inputs.mode != 'control'
+        id: rocket
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: '6291843'
+          private-key: ${{ secrets.ROCKET_TEST_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Check synthetic writes and re-read branch heads
+        env:
+          MODE: ${{ inputs.mode }}
+          APP_TOKEN: ${{ steps.rocket.outputs.token }}
+          INSTALLATION: ${{ steps.rocket.outputs.installation-id }}
+          CONTROL: ${{ inputs.mode == 'control' && github.token || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          e = os.environ
+          repo = 'StefVB92/iv-calculator-permissions-test'
+          mode = e['MODE']
+          if e['GITHUB_REPOSITORY'] != repo or mode not in ('control','app_stopped','app_running'):
+              raise SystemExit('Wrong test context')
+          if mode != 'control' and e['INSTALLATION'] != '194683278':
+              raise SystemExit('Unexpected installation')
+          token = e['CONTROL'] if mode == 'control' else e['APP_TOKEN']
+          if not token:
+              raise SystemExit('Missing token')
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+          def call(path, body=None):
+              req = urllib.request.Request('https://api.github.com/repos/'+repo+'/'+path,
+                  headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},
+                  data=json.dumps(body).encode() if body else None, method='PUT' if body else 'GET')
+              try:
+                  with client.open(req, timeout=15) as result:
+                      return result.status, json.load(result)
+              except urllib.error.HTTPError as error:
+                  return error.code, json.load(error)
+          def head(branch):
+              code, data = call('git/ref/heads/'+branch)
+              if code != 200 or data['ref'] != 'refs/heads/'+branch:
+                  raise SystemExit('Cannot verify '+branch)
+              return data['object']['sha']
+          marker = e['GITHUB_RUN_ID']+'-'+e['GITHUB_RUN_ATTEMPT']
+          for branch in ('xp-data','pokemon-data','gate','main','rocket-data'):
+              before = head(branch)
+              allowed = mode == 'app_running' and branch == 'rocket-data'
+              code, data = call('contents/probes/'+marker+'.txt', {
+                  'message':'Probe sandbox writer permissions', 'branch':branch,
+                  'content':base64.b64encode(b'Synthetic access test only\n').decode()})
+              after = head(branch)
+              print(mode, branch, code, before, after, flush=True)
+              if allowed:
+                  if code != 201 or after == before or data['commit']['sha'] != after or [p['sha'] for p in data['commit']['parents']] != [before]:
+                      raise SystemExit('Expected one forward commit')
+              elif code not in (409,422) or 'Cannot update this protected ref' not in data.get('message','') or after != before:
+                  raise SystemExit('Expected an explicit rule rejection and unchanged head')
+          PY
